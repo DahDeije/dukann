@@ -103,7 +103,27 @@ let cfg=lsGet(CFG)||{url:'',pass:'',me:''};
 let store=lsGet(EV)||{events:[],last:0,pending:[]};
 let D;
 function blank(){return {settings:{name:'دفتر المحل',cur:'',periodStart:''},products:[],customers:[],sales:[],payments:[],periods:[],purchases:[]};}
-function mk(t,d){return {id:uid(),t,d,by:cfg.me||'',at:new Date().toISOString()};}
+function mk(t,d){const [k,sm,a]=describe(t,d);return {id:uid(),t,d,by:cfg.me||'',at:new Date().toISOString(),k,s:sm,a};}
+/* وصف مقروء لكل عملية، يُكتب في جدول Google */
+function describe(t,d){
+  const m=n=>money(n||0), cn=id=>id?(cust(id)?.name||newCustName||'زبونة'):'زبونة نقدية';
+  try{switch(t){
+  case 'sale':{const s=d.sale,it=s.items.map(i=>i.name+' ×'+i.qty+' ('+m(i.price)+')').join('، '),r=s.total-(d.paid||0);
+    return ['بيع',`بيع لـ ${cn(s.customerId)||'زبونة جديدة'}: ${it} — المجموع ${m(s.total)}، المدفوع ${m(d.paid)}${r>0?'، الباقي دين '+m(r):''}${s.note?' — '+s.note:''}`,s.total];}
+  case 'sale.del':{const s=D.sales.find(x=>x.id===d.id);return ['حذف فاتورة',`حذف فاتورة ${s?cn(s.customerId)+' بقيمة '+m(s.total):''}`,s?-s.total:0];}
+  case 'pay':return ['دفعة',`دفعة من ${cn(d.customerId)}${d.note?' — '+d.note:''}`,d.amount];
+  case 'p.save':{const p=prod(d.id);return ['بضاعة',p?`تعديل قطعة: ${d.name} — السعر ${m(d.price)}${d.dq?'، الكمية '+(d.dq>0?'+':'')+d.dq:''}`:`إضافة قطعة: ${d.name} — الكمية ${d.dq}، سعر البيع ${m(d.price)}، التكلفة ${m(d.cost)}`,''];}
+  case 'p.del':return ['بضاعة','حذف قطعة: '+(prod(d.id)?.name||''),''];
+  case 'c.save':return ['زبونة',(cust(d.id)?'تعديل بيانات زبونة: ':'زبونة جديدة: ')+d.name+(d.phone?' — '+d.phone:''),''];
+  case 'c.del':return ['زبونة','حذف زبونة: '+(cust(d.id)?.name||''),''];
+  case 'buy':return ['مشتريات',`${D.purchases.some(x=>x.id===d.id)?'تعديل ':''}مشتريات: ${d.desc||''} — بضاعة ${m(d.goods)} + شحن ${m(d.ship)}${d.note?' — '+d.note:''}`,d.goods+d.ship];
+  case 'buy.del':{const b=D.purchases.find(x=>x.id===d.id);return ['مشتريات','حذف مشتريات: '+(b?b.desc:''),b?-(b.goods+b.ship):0];}
+  case 'set':return ['إعدادات','تعديل الإعدادات',''];
+  case 'period':return ['دورة',`إغلاق دورة ${d.p.start} ← ${d.p.end}: مبيعات ${m(d.p.sales)}، مقبوض ${m(d.p.cash)}، رأس مال ${m(d.p.capital)}`,''];
+  case 'import':return ['استرجاع','استرجاع / استيراد بيانات كاملة',''];
+  }}catch(e){}
+  return [t,'',''];
+}
 function emit(...evs){evs.forEach(([t,d])=>store.pending.push(mk(t,d)));lsSet(EV,store);rebuild();sync();autoBackup();}
 function rebuild(){
   const S=blank(),seen=new Set();
@@ -316,7 +336,7 @@ function delSale(id){
 }
 
 /* ===== بيع جديد ===== */
-let lines=[];
+let lines=[],newCustName='';
 function saleForm(presetCust){
   if(!D.products.some(p=>p.qty>0)){
     if(confirm('لا توجد بضاعة في المخزون. هل تريدين إضافة قطعة أولاً؟'))productForm();
@@ -370,7 +390,7 @@ function saveSale(){
   const total=sTotal();let paid=Math.min(num($('spaid').value),total);
   if(cid==='new'){
     const n=$('ncn').value.trim();if(!n)return alert('اكتبي اسم الزبونة');
-    cid=uid();evs.push(['c.save',{id:cid,name:n,phone:$('ncp').value.trim(),note:''}]);
+    cid=uid();evs.push(['c.save',{id:cid,name:n,phone:$('ncp').value.trim(),note:''}]);newCustName=n;
   }
   if(paid<total&&!cid)return alert('البيع بالدين يحتاج اسم الزبونة. اختاري زبونة أو أضيفي واحدة جديدة.');
   const s={id:uid(),date:new Date().toISOString(),customerId:cid||'',items:ls.map(l=>{const p=prod(l.pid);return{pid:l.pid,name:p.name,qty:l.qty,price:l.price,cost:p.cost||0};}),total,note:$('snote').value.trim()};
@@ -514,14 +534,14 @@ function savePay(cid,saleId){
 function moreView(){
   let last=null;try{last=localStorage.getItem(CFG+'_bk');}catch(e){}
   $('view').innerHTML=`
-  ${cfg.url?`<div class="card"><h3 style="margin:0">🔗 المشاركة مع الزميلة</h3>
-    <p class="mu">ضعي نفس الرابط وكلمة السر على الهاتفين، فترى كل واحدة ما تدخله الأخرى.</p>
+  <div class="card"><h3 style="margin:0">☁️ الربط مع Google Sheets</h3>
+    <p class="mu">كل عملية (بيع، دفعة، بضاعة، مشتريات...) تُسجَّل تلقائياً كسطر في جدول Google: التاريخ، من سجّلها، التفاصيل والمبلغ. والجدول نسخة احتياطية على الإنترنت أيضاً.</p>
     <label>اسمك (يظهر على ما تدخلينه)</label><input id="cme" value="${esc(cfg.me)}" placeholder="مثلاً: سارة">
-    <label>رابط الجدول المشترك</label><input id="curl" value="${esc(cfg.url)}" placeholder="https://script.google.com/macros/s/.../exec" dir="ltr">
+    <label>رابط الجدول (Web app URL)</label><input id="curl" value="${esc(cfg.url)}" placeholder="https://script.google.com/macros/s/.../exec" dir="ltr">
     <label>كلمة السر</label><input id="cpass" value="${esc(cfg.pass)}" dir="ltr">
     <p class="mu">الحالة: <b id="sync2"></b></p>
     <button class="btn" onclick="saveCfg()">💾 حفظ والاتصال</button>
-  </div>`:''}
+  </div>
   <div class="card"><h3 style="margin:0">الإعدادات</h3>
     <label>اسم المحل</label><input id="sn" value="${esc(D.settings.name)}">
     <label>العملة (مثلاً: ريال، دينار، جنيه)</label><input id="scur" value="${esc(D.settings.cur)}">
