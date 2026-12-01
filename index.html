@@ -98,7 +98,8 @@ label{display:block;font-size:13px;color:var(--mu);margin:10px 2px 4px}
    وكل هاتف يعيد بناء الحالة من نفس السجل، فترى كل واحدة ما أدخلته الأخرى. */
 const OLD='dukkan_v1', EV='dukkan_ev2', CFG='dukkan_cfg';
 function lsGet(k){try{return JSON.parse(localStorage.getItem(k));}catch(e){return null;}}
-function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){alert('تعذر الحفظ في الهاتف!');}}
+let lsWarned=false;
+function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){if(!lsWarned){lsWarned=true;setTimeout(()=>toast('⚠️ ذاكرة المتصفح ممتلئة، البيانات تُحفظ في النسخة الداخلية. احفظي نسخة احتياطية.'),500);}}}
 let cfg=lsGet(CFG)||{url:'',pass:'',me:''};
 let store=lsGet(EV)||{events:[],last:0,pending:[]};
 let D;
@@ -127,7 +128,7 @@ function describe(t,d){
 function emit(...evs){evs.forEach(([t,d])=>store.pending.push(mk(t,d)));lsSet(EV,store);rebuild();sync();autoBackup();}
 function rebuild(){
   const S=blank(),seen=new Set();
-  for(const e of [...store.events,...store.pending]){if(seen.has(e.id))continue;seen.add(e.id);try{apply(S,e);}catch(x){console.error(x);}}
+  for(const e of [...store.events,...store.pending]){if(seen.has(e.id))continue;seen.add(e.id);if(e.t==='import'&&e.d&&e.d._ids)e.d._ids.forEach(i=>seen.add(i));try{apply(S,e);}catch(x){console.error(x);}}
   if(!S.settings.periodStart){const f=S.sales.map(x=>x.date).sort()[0];S.settings.periodStart=dayKey(f||new Date());}
   D=S;
 }
@@ -135,7 +136,7 @@ function apply(S,e){
   const d=e.d,by=e.by||'';
   const P=id=>S.products.find(x=>x.id===id);
   switch(e.t){
-  case 'import':{const x=JSON.parse(JSON.stringify(d)),b=blank();Object.assign(S,b,x);S.settings=Object.assign(b.settings,x.settings||{});['products','customers','sales','payments','periods','purchases'].forEach(k=>S[k]=S[k]||[]);break;}
+  case 'import':{const x=JSON.parse(JSON.stringify(d)),b=blank();Object.assign(S,b,x);S.settings=Object.assign(b.settings,x.settings||{});['products','customers','sales','payments','periods','purchases'].forEach(k=>S[k]=S[k]||[]);delete S._ids;break;}
   case 'set':Object.assign(S.settings,d);break;
   case 'p.save':{let p=P(d.id);if(!p){p={id:d.id,qty:0,sold:0};S.products.push(p);}Object.assign(p,{name:d.name,cat:d.cat,cost:d.cost,price:d.price});p.qty+=d.dq||0;break;}
   case 'p.del':S.products=S.products.filter(p=>p.id!==d.id);break;
@@ -182,15 +183,24 @@ async function sync(){
   if(syncing){again=true;return;}
   syncing=true;setSync('busy');
   try{
-    if(store.pending.length){
-      const r=await (await fetch(cfg.url,{method:'POST',body:JSON.stringify({pass:cfg.pass,events:store.pending.slice(0,100)})})).json();
+    // لا نرسل ما هو موجود أصلاً في الجدول (أو في الرصيد المنقول لسجل جديد)
+    const known=new Set(store.events.map(e=>e.id));store.events.forEach(e=>{if(e.t==='import'&&e.d&&e.d._ids)e.d._ids.forEach(i=>known.add(i));});
+    store.pending=store.pending.filter(e=>!known.has(e.id));
+    if(store.pending.length&&store.last>0){ // بعد سجل جديد: نقرأ الجدول أولاً ثم نرسل
+      const r=await (await fetch(cfg.url,{method:'POST',body:JSON.stringify({pass:cfg.pass,epoch:store.epoch,events:store.pending.slice(0,100)})})).json();
+      if(r.error==='epoch'){store.events=[];store.last=0;store.epoch=undefined;lsSet(EV,store);again=true;throw new Error('reset');}
       if(r.error)throw new Error(r.error);
     }
     const r=await (await fetch(cfg.url+(cfg.url.includes('?')?'&':'?')+'pass='+encodeURIComponent(cfg.pass)+'&since='+store.last)).json();
     if(r.error)throw new Error(r.error);
     const had=store.events.length;
+    if(store.epoch===undefined&&(!r.epoch||store.last===0)){store.epoch=r.epoch||'';}
+    else if((r.epoch||'')!==(store.epoch||'')){ // بدأ سجل جديد في الجدول: نحمّله من أوله (الرصيد المنقول)
+      store.epoch=r.epoch||'';store.events=[];store.last=0;lsSet(EV,store);again=true;throw new Error('reset');}
+    if(r.last<store.last){store.last=r.last;} // صفوف حُذفت يدوياً: نحتفظ بالبيانات على الهاتف
+    r.events.forEach(e=>{delete e.s;delete e.k;delete e.a;});
     store.events.push(...r.events);store.last=r.last;
-    const ids=new Set(store.events.map(e=>e.id));
+    const ids=new Set(store.events.map(e=>e.id));store.events.forEach(e=>{if(e.t==='import'&&e.d&&e.d._ids)e.d._ids.forEach(i=>ids.add(i));});
     const before=store.pending.length;
     store.pending=store.pending.filter(e=>!ids.has(e.id));
     lsSet(EV,store);
@@ -202,7 +212,7 @@ async function sync(){
     }
     if(store.pending.length)again=true;
     setSync(store.pending.length?'pend':'ok');
-  }catch(e){setSync(e.message==='pass'?'pass':'off');}
+  }catch(e){if(e.message==='reset'){rebuild();}else setSync(e.message==='pass'?'pass':'off');}
   finally{syncing=false;if(again){again=false;setTimeout(sync,300);}}
 }
 setInterval(()=>{if(!document.hidden)sync();},20000);
@@ -213,7 +223,7 @@ if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
 
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const num=v=>{v=String(v??'').replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));const n=parseFloat(v);return isNaN(n)?0:n;};
+const num=v=>{v=String(v??'').replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[٫]/g,'.').replace(/[,،\s]/g,'');const n=parseFloat(v);return isNaN(n)?0:n;};
 const money=n=>(Math.round(n*100)/100).toLocaleString('en')+(D.settings.cur?' '+D.settings.cur:'');
 const dayKey=d=>{d=new Date(d);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');};
 /* الدورة: 4 أشهر من تاريخ البداية */
@@ -395,7 +405,7 @@ function saveSale(){
   if(paid<total&&!cid)return alert('البيع بالدين يحتاج اسم الزبونة. اختاري زبونة أو أضيفي واحدة جديدة.');
   const s={id:uid(),date:new Date().toISOString(),customerId:cid||'',items:ls.map(l=>{const p=prod(l.pid);return{pid:l.pid,name:p.name,qty:l.qty,price:l.price,cost:p.cost||0};}),total,note:$('snote').value.trim()};
   evs.push(['sale',{sale:s,paid}]);
-  emit(...evs);closeSheet();render();toast(paid<total?'تم الحفظ — مسجّل كدين':'تم البيع ✔');
+  emit(...evs);newCustName='';closeSheet();render();toast(paid<total?'تم الحفظ — مسجّل كدين':'تم البيع ✔');
 }
 
 /* ========== البضاعة ========== */
@@ -541,6 +551,8 @@ function moreView(){
     <label>كلمة السر</label><input id="cpass" value="${esc(cfg.pass)}" dir="ltr">
     <p class="mu">الحالة: <b id="sync2"></b></p>
     <button class="btn" onclick="saveCfg()">💾 حفظ والاتصال</button>
+    ${cfg.url?`<button class="btn ghost" onclick="newLog()">📄 بدء سجل جديد فارغ في الجدول</button>
+    <p class="mu">ينقل السجل الحالي إلى ورقة أرشيف تستطيعون تعديلها أو حذفها، ويبدأ سجل فارغ برصيد البضاعة والديون.</p>`:''}
   </div>
   <div class="card"><h3 style="margin:0">الإعدادات</h3>
     <label>اسم المحل</label><input id="sn" value="${esc(D.settings.name)}">
@@ -646,10 +658,11 @@ async function restoreSnap(k){
 }
 // عند الفتح: إذا كانت بيانات الهاتف فارغة وتوجد نسخة داخلية، تُسترجع تلقائياً
 async function recoverIfEmpty(){
-  if(store.events.length||store.pending.length)return autoBackup();
+  const cnt=x=>((x&&x.events)||[]).length+((x&&x.pending)||[]).length;
   try{const s2=await IDB.get('store');
-    if(s2&&((s2.events||[]).length||(s2.pending||[]).length)){store=s2;lsSet(EV,store);rebuild();render();toast('✔ تم استرجاع البيانات تلقائياً من النسخة الداخلية');}
+    if(s2&&cnt(s2)>cnt(store)){const empty=!cnt(store);store=s2;lsSet(EV,store);rebuild();render(true);if(empty)toast('✔ تم استرجاع البيانات تلقائياً من النسخة الداخلية');return;}
   }catch(e){}
+  if(cnt(store))autoBackup();
 }
 function dl(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();}
 function restore(f){
@@ -740,10 +753,34 @@ function delBuy(id){
   if(!confirm('حذف هذه المشتريات؟'))return;
   emit(['buy.del',{id}]);closeSheet();render(true);capitalView();
 }
+async function newLog(){
+  if(!cfg.url)return alert('التطبيق غير مربوط بـ Google Sheets');
+  if(!confirm('بدء سجل جديد فارغ في Google Sheets؟\n\n• السجل الحالي ينتقل إلى ورقة «أرشيف» (تستطيعون تعديلها أو حذفها).\n• البضاعة والزبائن والديون تنتقل كرصيد إلى السجل الجديد.\n• لا يضيع أي شيء من التطبيق.'))return;
+  toast('⏳ جاري تجهيز السجل الجديد...');
+  for(let tries=0;tries<3;tries++){
+    await sync();
+    while(syncing)await new Promise(r=>setTimeout(r,300));
+    if(store.pending.length||syncSt!=='ok'){if(tries<2)continue;return alert('لا يمكن الآن: تأكدي من الإنترنت وأن كل العمليات أُرسلت (✓ متزامن)، ثم حاولي مرة أخرى.');}
+    const ids=[];const seen=new Set();for(const e of store.events){if(!seen.has(e.id)){seen.add(e.id);ids.push(e.id);if(e.t==='import'&&e.d&&e.d._ids)e.d._ids.forEach(i=>{if(!seen.has(i)){seen.add(i);ids.push(i);}});}}
+    const debt=D.sales.reduce((a,s)=>a+due(s),0), qty=D.products.reduce((a,p)=>a+Math.max(0,p.qty),0);
+    const ev=mk('import',{...JSON.parse(JSON.stringify(D)),_ids:ids});
+    ev.k='بداية سجل جديد';ev.s=`سجل جديد — الرصيد المنقول: ${qty} قطعة في المخزون، ${D.customers.length} زبونة، ديون عند الناس ${money(debt)}`;ev.a='';
+    try{
+      const r=await (await fetch(cfg.url,{method:'POST',body:JSON.stringify({pass:cfg.pass,action:'rotate',last:store.last,epoch:store.epoch||'',event:ev})})).json();
+      if(r.error==='stale')continue;
+      if(r.error)throw new Error(r.error);
+      delete ev.s;delete ev.k;delete ev.a;
+      store={events:[ev],last:r.last,pending:[],epoch:r.epoch};lsSet(EV,store);rebuild();render(true);autoBackup();
+      setSync('ok');alert('✔ تم بدء سجل جديد.\nالسجل القديم محفوظ في ورقة: '+r.archive);return;
+    }catch(e){return alert('تعذر بدء سجل جديد. تأكدي من الإنترنت وحاولي مرة أخرى.');}
+  }
+  alert('تعذر بدء سجل جديد الآن، حاولي بعد قليل.');
+}
 function newPeriod(){
   if(!confirm('إغلاق الدورة الحالية وحفظ حصيلتها، وبدء دورة جديدة من اليوم؟\n(الديون والبضاعة تبقى كما هي)'))return;
   const P=periodStats(), today=dayKey(new Date());
   emit(['period',{p:{start:pStart(),end:today,...P},start:today}]);go('home');toast('بدأت دورة جديدة ✔');
+  if(cfg.url)setTimeout(()=>{if(confirm('هل تريدين أيضاً بدء سجل جديد فارغ في Google Sheets لهذه الدورة؟'))newLog();},400);
 }
 
 // نقل البيانات من النسخة السابقة للتطبيق (إن وجدت)
